@@ -1,0 +1,61 @@
+# 운영 비서가 저장소 주인을 부른다. 이슈는 주인의 PAT로 써져서 GitHub이 "내 활동"으로 보고 알리지 않는다.
+# 그래서 github-actions[bot]이 주인을 멘션하는 댓글을 단다. ops-assistant가 workflow_dispatch로 부른다.
+# 글은 여기 고정. 이슈 내용이나 입력을 옮겨 적지 않는다.
+name: Ops notify
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "장애 이슈 번호"
+        type: string
+        required: true
+      kind:
+        description: "opened = 새로 열림, reminder = 아직 안 풀림"
+        type: choice
+        options: [opened, reminder]
+        required: true
+      seq:
+        description: "이 이슈에서 몇 번째 부름인지 (같은 번호는 한 번만 단다)"
+        type: string
+        required: true
+
+permissions:
+  issues: write
+
+concurrency:
+  group: ops-notify-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 주인 부르기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          ISSUE: ${{ inputs.issue }}
+          KIND: ${{ inputs.kind }}
+          SEQ: ${{ inputs.seq }}
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "::error::이슈 번호 형식 오류"; exit 1; }
+          [[ "$SEQ" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "::error::seq 형식 오류"; exit 1; }
+          case "$KIND" in
+            opened) text="장애 이슈가 열렸습니다. 위 내용을 확인해 주세요." ;;
+            reminder) text="이 장애가 아직 풀리지 않았습니다. 확인해 주세요." ;;
+            *) echo "::error::kind 형식 오류"; exit 1 ;;
+          esac
+          open=$(gh api "repos/$REPO/issues/$ISSUE" --jq '.state == "open" and any(.labels[]; .name == "ops-incident")')
+          [ "$open" = "true" ] || { echo "열린 장애 이슈가 아님 — 부르지 않음"; exit 0; }
+          export MARK="<!-- ops-notify:$SEQ -->"
+          found=$(gh api --paginate "repos/$REPO/issues/$ISSUE/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARK))) | .id')
+          [ -z "$found" ] || { echo "이미 부름 — 다시 부르지 않음"; exit 0; }
+          gh api "repos/$REPO/issues/$ISSUE/comments" -f body="@$OWNER $text
+
+          $MARK" > /dev/null
+          echo "불렀음"

@@ -1,0 +1,188 @@
+# 장애 이슈에 주인이 fix-code 라벨을 달면 개발 에이전트가 코드를 고쳐 PR로 올린다(4단계). 병합은 사람이 한다.
+# 작업을 셋으로 나눈 까닭: AI가 고친 코드는 사람이 보기 전에 test에서 돈다. 그래서
+#   agent   = Claude 키가 있지만 고친 코드를 실행하지 않고,
+#   test    = 고친 코드를 실행하지만 비밀값이 없고,
+#   publish = 쓰기 권한이 있지만 고친 코드를 실행하지 않는다(경로를 다시 검사하고 올리기만).
+# 훈련: workflow_dispatch에서 base를 drill/... 브랜치로 고르면 main과 서버를 건드리지 않는다.
+name: Ops fix
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "장애 이슈 번호"
+        type: string
+        required: true
+      base:
+        description: "고칠 브랜치 (main 또는 drill/...)"
+        type: string
+        default: main
+
+permissions: {}
+
+concurrency:
+  group: ops-fix-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  agent:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'fix-code'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      issue: ${{ steps.gate.outputs.issue }}
+      base: ${{ steps.gate.outputs.base }}
+      sha: ${{ steps.sha.outputs.sha }}
+      changed: ${{ steps.fix.outputs.changed }}
+    steps:
+      - name: 주인이 부른 장애 이슈인지 확인
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          ACTOR: ${{ github.event.sender.login }}
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+          BASE: ${{ inputs.base || 'main' }}
+        run: |
+          set -euo pipefail
+          [ "${ACTOR,,}" = "${OWNER,,}" ] || { echo "::error::저장소 주인만 부를 수 있음"; exit 1; }
+          [[ "$ISSUE" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "::error::이슈 번호 형식 오류"; exit 1; }
+          [[ "$BASE" =~ ^(main|drill/[a-z0-9-]{1,40})$ ]] || { echo "::error::base는 main 또는 drill/..."; exit 1; }
+          gh api "repos/$REPO/issues/$ISSUE" > "$RUNNER_TEMP/one.json"
+          jq -e '(has("pull_request") | not) and any(.labels[]; .name == "ops-incident")' "$RUNNER_TEMP/one.json" > /dev/null \
+            || { echo "::error::장애 이슈가 아님"; exit 1; }
+          gh api "repos/$REPO/issues/$ISSUE/comments?per_page=100" > "$RUNNER_TEMP/comments.json"
+          jq --slurpfile c "$RUNNER_TEMP/comments.json" '. + {comment_list: $c[0]}' "$RUNNER_TEMP/one.json" > "$RUNNER_TEMP/issue.json"
+          { echo "ready=true"; echo "issue=$ISSUE"; echo "base=$BASE"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.gate.outputs.base }}
+          fetch-depth: 50
+          persist-credentials: false
+      - id: sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ops_assistant/requirements.txt
+      - run: pip install -q -r ops_assistant/requirements.txt
+      - name: 개발 에이전트
+        id: fix
+        env:
+          LLM_PROVIDER: anthropic
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          python -X utf8 -m ops_assistant.fix_agent run "$RUNNER_TEMP/issue.json" "$RUNNER_TEMP/fix"
+          if [ -f "$RUNNER_TEMP/fix/fix.patch" ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fix
+          path: ${{ runner.temp }}/fix
+          retention-days: 7
+
+  test:
+    needs: agent
+    if: needs.agent.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.agent.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: fix
+          path: ${{ runner.temp }}/fix
+      - name: 고친 설정으로 사이트 띄워 보기
+        run: |
+          set -euo pipefail
+          python3 -m ops_assistant.fix_agent check "$RUNNER_TEMP/fix/fix.patch"
+          git apply "$RUNNER_TEMP/fix/fix.patch"
+          docker network create wiki_default > /dev/null
+          docker compose up -d --build
+          for i in $(seq 1 15); do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/healthz && break
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:8080/healthz
+          # 앞단 Caddy처럼 컨테이너 네트워크에서 wiki-app:80 으로 데모 페이지를 받아 본다
+          for f in viewer.html public/viewer.html; do
+            want=$(sha256sum "out/$f" | cut -d" " -f1)
+            got=$(docker run --rm --network wiki_default caddy:2-alpine wget -qO- "http://wiki-app:80/$f" | sha256sum | cut -d" " -f1)
+            [ "$want" = "$got" ] || { echo "::error::$f 내용이 다름"; exit 1; }
+          done
+          echo "사이트가 뜨고 내용도 맞음"
+
+  publish:
+    needs: [agent, test]
+    if: always() && needs.agent.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.agent.outputs.sha || 'main' }}
+      - uses: actions/download-artifact@v4
+        continue-on-error: true   # agent가 중간에 죽었으면 없다 → 못 했다고 댓글
+        with:
+          name: fix
+          path: ${{ runner.temp }}/fix
+      - name: PR과 댓글 올리기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          ISSUE: ${{ needs.agent.outputs.issue }}
+          BASE: ${{ needs.agent.outputs.base }}
+          TEST: ${{ needs.test.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/fix"
+          tail="[실행 기록]($RUN_URL)"
+          if [ ! -f "$d/report.json" ]; then
+            printf '## 개발 에이전트의 코드 확인\n끝내지 못했습니다.' > "$d.md"
+          else
+            python3 -m ops_assistant.fix_agent text "$d/report.json" comment > "$d.md"
+            if [ -f "$d/fix.patch" ] && [ "$TEST" = "success" ]; then
+              python3 -m ops_assistant.fix_agent check "$d/fix.patch"
+              python3 -m ops_assistant.fix_agent text "$d/report.json" pr > "$d.pr.md"
+              printf '\n\n장애 이슈: #%s\n' "$ISSUE" >> "$d.pr.md"
+              branch="ops/fix-$ISSUE"
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git checkout -q -B "$branch"
+              git apply --index "$d/fix.patch"
+              git commit -q -m "장애 #$ISSUE 고침 제안 (개발 에이전트)"
+              git push -q -f origin "$branch"
+              url=$(gh pr list -R "$REPO" --head "$branch" --base "$BASE" --state open --json url --jq '.[0].url // ""')
+              if [ -n "$url" ]; then
+                gh pr edit "$url" --body-file "$d.pr.md" > /dev/null
+              else
+                url=$(gh pr create -R "$REPO" --base "$BASE" --head "$branch" --title "장애 #$ISSUE 고침 제안" --body-file "$d.pr.md" | tail -n 1)
+              fi
+              tail="사이트를 띄워 보는 시험을 통과해 PR을 열었습니다: $url · $tail"
+            elif [ -f "$d/fix.patch" ]; then
+              tail="고쳐 봤지만 사이트를 띄워 보는 시험을 통과하지 못해 PR을 열지 않았습니다. $tail"
+            else
+              tail="고친 코드가 없어 PR을 열지 않았습니다. $tail"
+            fi
+          fi
+          printf '\n\n@%s %s\n' "$OWNER" "$tail" >> "$d.md"
+          gh issue comment "$ISSUE" -R "$REPO" --body-file "$d.md" > /dev/null
+          gh api -X DELETE "repos/$REPO/issues/$ISSUE/labels/fix-code" > /dev/null 2>&1 || true

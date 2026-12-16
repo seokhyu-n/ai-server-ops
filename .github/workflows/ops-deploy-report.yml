@@ -1,0 +1,75 @@
+# 배포 뒤 확인 결과를 그 배포의 PR에 댓글로 단다(5단계). ops-assistant가 배포 약 14분 뒤 workflow_dispatch로 부른다.
+# 비교는 서버의 코드가 했다. 여기서는 적기만 한다. 나빠졌을 때만 주인을 멘션한다.
+name: Ops deploy report
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "배포된 PR 번호 (PR 없이 올렸으면 비움 → 실행 요약에만 남김)"
+        type: string
+        required: false
+      key:
+        description: "배포 번호: 커밋-시각 (같은 번호는 한 번만 단다)"
+        type: string
+        required: true
+      verdict:
+        description: "ok = 정상, bad = 나빠짐, unknown = 판단 못 함"
+        type: choice
+        options: [ok, bad, unknown]
+        required: true
+      report:
+        description: "비교한 값"
+        type: string
+        required: true
+
+permissions:
+  pull-requests: write
+
+concurrency:
+  group: ops-deploy-report-${{ inputs.key }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 결과 적기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          PR: ${{ inputs.pr }}
+          KEY: ${{ inputs.key }}
+          VERDICT: ${{ inputs.verdict }}
+          REPORT: ${{ inputs.report }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^([1-9][0-9]{0,8})?$ ]] || { echo "::error::PR 번호 형식 오류"; exit 1; }
+          [[ "$KEY" =~ ^[0-9a-f]{7,40}-[0-9]{10}$ ]] || { echo "::error::배포 번호 형식 오류"; exit 1; }
+          tail=""
+          case "$VERDICT" in
+            ok) head="✅ 배포 확인: 정상" ;;
+            unknown) head="❔ 배포 확인: 판단 못 함" ;;
+            bad)
+              head="⚠️ 배포 확인: 나빠짐"
+              tail="@$OWNER 배포 뒤에 나빠졌습니다. 시각이 겹친다는 뜻이고, 배포가 원인이라는 증거는 아닙니다. 원인이 이 배포가 맞으면 이 PR 아래쪽의 **Revert** 버튼으로 되돌리기 PR을 만들 수 있습니다." ;;
+            *) echo "::error::판정 형식 오류"; exit 1 ;;
+          esac
+          export MARK="<!-- ops-deploy:$KEY -->"
+          body="### $head (\`${KEY%%-*}\`)
+          ${REPORT:0:3000}
+
+          배포 전 10분과 배포 뒤 3~13분의 Zabbix 값을 비교했습니다.
+
+          $tail
+
+          $MARK"
+          printf '%s\n' "$body" >> "$GITHUB_STEP_SUMMARY"
+          [ -n "$PR" ] || { echo "PR 없음 — 실행 요약에만 남김"; exit 0; }
+          found=$(gh api --paginate "repos/$REPO/issues/$PR/comments?per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains(env.MARK))) | .id')
+          [ -z "$found" ] || { echo "이미 적음"; exit 0; }
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$body" > /dev/null
+          echo "적었음"

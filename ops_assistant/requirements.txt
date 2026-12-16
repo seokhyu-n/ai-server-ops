@@ -1,0 +1,10 @@
+httpx
+mcp>=1.26,<2
+uvicorn
+starlette
+langchain>=1.0
+langchain-openai
+langchain-anthropic>=1.9
+langchain-mcp-adapters
+a2a-sdk[http-server]>=1.4,<2
+pytest

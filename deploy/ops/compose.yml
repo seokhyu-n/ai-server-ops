@@ -1,0 +1,219 @@
+# 서버 운영 비서 1~2단계: Zabbix(감시) + zabbix-mcp(읽기 전용 MCP) + ops-agent(필요할 때만).
+# 서버에서:  cd ~/ai-server-ops && docker compose -p ops -f deploy/ops/compose.yml --env-file ~/ops/.env up -d --build
+# 비밀값은 서버 ~/ops/.env 에만(저장소에 없음). 만들기: deploy/ops/init_env.sh
+#
+# 바깥 포트 없음(방화벽 22/80/443 그대로). zabbix-server 10051은 127.0.0.1에만(호스트 네트워크의 agent2용).
+# Zabbix 웹은 앞단 Caddy(zabbix.<WIKI_HOST>, 비밀번호)로만 보이게 wiki_default 네트워크에 붙인다.
+# 2GB 서버라 모두 mem_limit. 모자라면 설계 5.7의 ②~④ 순서로 줄인다.
+name: ops
+
+x-zbx-db: &zbx-db
+  DB_SERVER_HOST: postgres
+  POSTGRES_USER: zabbix
+  POSTGRES_DB: zabbix
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 없음}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=40"]
+    environment:
+      POSTGRES_USER: zabbix
+      POSTGRES_DB: zabbix
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 없음}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  zabbix-server:
+    image: zabbix/zabbix-server-pgsql:alpine-7.0-latest
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on: [postgres]
+    environment:
+      <<: *zbx-db
+      ZBX_CACHESIZE: 16M
+      ZBX_STARTPOLLERS: "3"
+    ports:
+      - "127.0.0.1:10051:10051"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # 호스트 네트워크의 agent2(10050)에 닿는 길
+
+  zabbix-web:
+    # Zabbix API(/api_jsonrpc.php)도 여기서 나온다 → zabbix-mcp가 쓰므로 항상 켠다.
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.0-latest
+    restart: unless-stopped
+    mem_limit: 160m
+    depends_on: [postgres, zabbix-server]
+    environment:
+      <<: *zbx-db
+      ZBX_SERVER_HOST: zabbix-server
+      PHP_TZ: Asia/Seoul
+    networks: [default, wiki]
+
+  zabbix-agent2:
+    image: zabbix/zabbix-agent2:alpine-7.0-latest
+    restart: unless-stopped
+    mem_limit: 64m
+    network_mode: host      # 서버 자체(CPU·메모리·디스크·네트워크)를 보려고
+    pid: host
+    environment:
+      ZBX_HOSTNAME: lighthouse
+      # 이미지가 ZBX_SERVER_HOST를 Server·ServerActive 앞에 붙인다(기본값 zabbix-server는 호스트 네트워크에서 안 풀림).
+      ZBX_SERVER_HOST: "127.0.0.1"
+      ZBX_PASSIVESERVERS: "172.16.0.0/12"   # 도커 브리지에서 오는 zabbix-server
+    # 도커 소켓은 이 컨테이너에만 준다(Zabbix 공식 수집기, LLM이 닿지 않음).
+    # :ro 로 붙여도 도커 API 쓰기는 막히지 않으므로, LLM에 닿는 zabbix-mcp·ops-agent에는 주지 않는다.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 컨테이너 안 '/'는 overlay라 Linux 템플릿이 건너뛴다 → 서버 디스크를 /hostfs로 읽기 전용으로 보여 준다.
+      # 디스크 항목 키: vfs.fs.dependent.size[/hostfs,pused]
+      - /:/hostfs:ro
+    group_add:
+      - "${DOCKER_GID:?DOCKER_GID 없음}"
+
+  zabbix-mcp:
+    build: {context: ../../ops_assistant}
+    image: ops-assistant:local
+    restart: unless-stopped
+    mem_limit: 96m
+    depends_on: [zabbix-web]
+    environment:
+      ZBX_URL: http://zabbix-web:8080/api_jsonrpc.php
+      ZBX_API_TOKEN: ${ZBX_API_TOKEN:-}
+      MCP_TOKEN: ${MCP_TOKEN:?MCP_TOKEN 없음}
+
+  docker-proxy:
+    # 도커 API 중 컨테이너 조회(GET)만 통과시킨다. 조회에는 환경 변수도 보이므로 logs-mcp만 닿는 네트워크에 둔다.
+    image: tecnativa/docker-socket-proxy:3.4
+    restart: unless-stopped
+    mem_limit: 48m
+    environment: {CONTAINERS: "1", POST: "0"}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [docker-api]
+
+  logs-mcp:
+    # wiki-app·wiki-caddy-1의 상태와 로그만(읽기 전용 MCP). LLM은 이 도구까지만 닿는다.
+    image: ops-assistant:local
+    restart: unless-stopped
+    mem_limit: 96m
+    depends_on: [docker-proxy, zabbix-mcp]
+    command: ["python", "-m", "ops_assistant.logs_mcp"]
+    environment:
+      DOCKER_API_URL: http://docker-proxy:2375
+      SITE_HOST: ${SITE_HOST:-demo.${WIKI_HOST:?WIKI_HOST 없음}}
+      MCP_TOKEN: ${MCP_TOKEN:?MCP_TOKEN 없음}
+    networks: [default, docker-api]
+
+  dev-agent:
+    # 개발 에이전트(A2A 서버): 배포·커밋 기록만 읽고 운영 에이전트의 질문에 답한다. GitHub 토큰 없음.
+    image: ops-assistant:local
+    profiles: ["orchestrator"]
+    restart: unless-stopped
+    mem_limit: 192m
+    depends_on: [zabbix-mcp]
+    command: ["python", "-m", "ops_assistant.dev_agent"]
+    environment:
+      DEV_AGENT_URL: http://dev-agent:8040/
+      REPO_GIT_DIR: /repo.git
+      MCP_TOKEN: ${MCP_TOKEN:?MCP_TOKEN 없음}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+    volumes:
+      - ../../.git:/repo.git:ro
+
+  zbx-setup:
+    # 설정 때만: docker compose ... run --rm zbx-setup [--dry-run]
+    # 관리자 토큰은 이 일회용 서비스에만 넘긴다(늘 도는 zabbix-mcp에는 주지 않음).
+    image: ops-assistant:local
+    profiles: ["cli"]
+    mem_limit: 96m
+    entrypoint: ["python", "-m", "ops_assistant.zbx_setup"]
+    environment:
+      ZBX_URL: http://zabbix-web:8080/api_jsonrpc.php
+      ZBX_ADMIN_TOKEN: ${ZBX_ADMIN_TOKEN:-}
+      ZBX_HOST_NAME: ${ZBX_HOST_NAME:-lighthouse}
+      # 감시하는 서비스 = 사이트 하나.
+      # 웹 시나리오: https://SITE_HOST/ 가 200이고 SITE_TEXT(데모판 원본 HTML의 고정 <title>)가 있어야 정상.
+      SITE_HOST: ${SITE_HOST:-demo.${WIKI_HOST:?WIKI_HOST 없음}}
+      SITE_TEXT: ${SITE_TEXT:-데모 사이트}
+      OPS_HOOK_TOKEN: ${OPS_HOOK_TOKEN:-}
+
+  ops-agent:
+    # 늘 돌지 않는다: docker compose ... run --rm ops-agent python -m ops_assistant.agent "서버 상태 어때?"
+    image: ops-assistant:local
+    profiles: ["cli"]
+    mem_limit: 192m
+    command: ["python", "-m", "ops_assistant.agent"]
+    environment:
+      ZBX_HOST_NAME: ${ZBX_HOST_NAME:-lighthouse}   # drill(훈련 경보)용
+      MCP_URL: http://zabbix-mcp:8020/mcp
+      MCP_TOKEN: ${MCP_TOKEN:?MCP_TOKEN 없음}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPS_TRACE_DIR: /data/trace
+    volumes:
+      - trace:/data/trace
+
+  ops-assistant:
+    # 총괄(3단계): Zabbix 웹훅 → 진단 → GitHub 이슈 → 승인 → 조치 부탁 → 확인.
+    # GH_TOKEN·OPS_HOOK_TOKEN·GH_REPO·GH_OWNER가 있어야 뜬다 → Deploy가 다 있을 때만 이 profile을 켠다.
+    # 도커 소켓·SSH 키·바깥 포트 없음. 서버를 바꾸는 길은 ops-action.yml 하나뿐이다.
+    build: {context: ../../ops_assistant}
+    image: ops-assistant:local
+    profiles: ["orchestrator"]
+    restart: unless-stopped
+    mem_limit: 224m
+    depends_on: [zabbix-mcp, logs-mcp, dev-agent]
+    command: ["python", "-m", "ops_assistant.assistant"]
+    environment:
+      ZBX_URL: http://zabbix-web:8080/api_jsonrpc.php
+      ZBX_API_TOKEN: ${ZBX_API_TOKEN:-}
+      ZBX_HOST_NAME: ${ZBX_HOST_NAME:-lighthouse}
+      MCP_URL: http://zabbix-mcp:8020/mcp
+      LOGS_MCP_URL: http://logs-mcp:8021/mcp
+      DEV_AGENT_URL: http://dev-agent:8040/
+      MCP_TOKEN: ${MCP_TOKEN:?MCP_TOKEN 없음}
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      GH_TOKEN: ${GH_TOKEN:-}
+      GH_REPO: ${GH_REPO:-}
+      GH_OWNER: ${GH_OWNER:-}
+      OPS_HOOK_TOKEN: ${OPS_HOOK_TOKEN:-}
+      SITE_HOST: ${SITE_HOST:-demo.${WIKI_HOST:?WIKI_HOST 없음}}
+      SITE_TEXT: ${SITE_TEXT:-데모 사이트}
+      ALLOWED_ACTIONS: ${ALLOWED_ACTIONS:-}
+      DIAG_DAILY_LIMIT: ${DIAG_DAILY_LIMIT:-}
+      DEDUPE_MINUTES: ${DEDUPE_MINUTES:-}
+      GROUP_MINUTES: ${GROUP_MINUTES:-}
+      REMIND_FIRST_MINUTES: ${REMIND_FIRST_MINUTES:-}
+      REMIND_EVERY_MINUTES: ${REMIND_EVERY_MINUTES:-}
+      OPS_TRACE_DIR: /data/trace
+      REPO_GIT_DIR: /repo.git   # 배포 기록(reflog) → 배포 뒤 확인
+    volumes:
+      - ../../.git:/repo.git:ro
+      - ops_state:/data/state
+      - trace:/data/trace
+
+networks:
+  docker-api:
+    internal: true
+  wiki:
+    name: wiki_default
+    external: true
+
+volumes:
+  pgdata:
+  trace:
+  ops_state:

@@ -1,0 +1,46 @@
+# 장애 모의 시험(6단계): 꾸민 장애 6가지로 진단 AI를 채점한다. 서버와 사이트에는 닿지 않는다. Claude API 비용이 든다.
+name: Ops eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "모델(쉼표로)"
+        default: claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5
+      runs:
+        description: "장애마다 몇 번(1~5)"
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ops-eval
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ops_assistant/requirements.txt
+      - run: pip install -q -r ops_assistant/requirements.txt
+      - env:
+          LLM_PROVIDER: anthropic
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MODELS: ${{ inputs.models || 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5' }}
+          RUNS: ${{ inputs.runs || '3' }}
+        run: |
+          python -X utf8 -m ops_assistant.evaluate "$RUNNER_TEMP/eval" --models "$MODELS" --runs "$RUNS"
+          cat "$RUNNER_TEMP/eval/report.md" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval
+          path: ${{ runner.temp }}/eval

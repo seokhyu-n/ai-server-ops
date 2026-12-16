@@ -1,0 +1,71 @@
+# 운영 비서의 승인된 조치 (3단계). ops-assistant가 승인 확인 뒤 workflow_dispatch로 부른다.
+# 여기서 승인을 한 번 더 확인하고, 서버에서는 deploy/ops/allowed_action.sh 하나만 실행한다.
+name: Ops action
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "조치 (허용 목록)"
+        type: choice
+        options: ["restart:wiki-app"]
+        required: true
+      issue:
+        description: "승인이 달린 장애 이슈 번호"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ops-action
+  cancel-in-progress: false
+
+jobs:
+  act:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      ACTION: ${{ inputs.action }}
+      ISSUE: ${{ inputs.issue }}
+    steps:
+      - name: 승인 다시 확인
+        id: approval
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "::error::이슈 번호가 숫자가 아님"; exit 1; }
+          gh api "repos/$REPO/issues/$ISSUE" > issue.json
+          jq -e '.state == "open" and ([.labels[].name] | any(. == "ops-incident") and any(. == "approve"))' issue.json > /dev/null \
+            || { echo "::error::열린 장애 이슈에 approve 라벨이 없음"; exit 1; }
+          gh api --paginate "repos/$REPO/issues/$ISSUE/events?per_page=100" > events.json
+          actor=$(jq -rs 'add | map(select(.event == "labeled" and .label.name == "approve")) | last | .actor.login // ""' events.json)
+          [ "${actor,,}" = "${OWNER,,}" ] || { echo "::error::저장소 주인이 단 승인이 아님"; exit 1; }
+          echo "승인 확인됨"
+
+      - name: 서버에서 조치
+        id: act
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          fingerprint: ${{ vars.SSH_HOST_FINGERPRINT }}
+          command_timeout: 5m
+          envs: ACTION
+          script: |
+            bash ~/ai-server-ops/deploy/ops/allowed_action.sh "$ACTION"
+
+      - name: 결과를 이슈에 적기
+        if: ${{ always() && steps.approval.outcome == 'success' }}
+        env:
+          OUTCOME: ${{ steps.act.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" = "success" ]; then r="성공"; else r="실패"; fi
+          gh api "repos/$REPO/issues/$ISSUE/comments" -f body="조치 \`$ACTION\` 결과: $r ([실행 기록]($RUN_URL))" > /dev/null
